@@ -27,14 +27,18 @@ export default function MonthSelector({ selectedMonth, selectedYear, onChange })
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
+  const now = new Date();
+  const currentMonth = now.getMonth() + 1;
+  const currentYear = now.getFullYear();
+
   const handleSelectMonth = (monthIndex) => {
     onChange(monthIndex + 1, viewYear);
     setIsOpen(false);
   };
 
   const handleResetToCurrent = () => {
-    onChange(9, 2026);
-    setViewYear(2026);
+    onChange(currentMonth, currentYear);
+    setViewYear(currentYear);
     setIsOpen(false);
   };
 
@@ -111,7 +115,7 @@ export default function MonthSelector({ selectedMonth, selectedYear, onChange })
               onClick={handleResetToCurrent}
               className="h-6 px-2 text-[10px] text-primary hover:text-primary"
             >
-              <ButtonText>Current (Sep &apos;26)</ButtonText>
+              <ButtonText>Current ({MONTH_NAMES[currentMonth - 1]} &apos;{String(currentYear).slice(-2)})</ButtonText>
             </Button>
           </HStack>
         </Card>

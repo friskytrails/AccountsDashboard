@@ -67,10 +67,12 @@ export default function AddTransactionModal({
   isOpen,
   onClose,
   onSuccess,
-  selectedMonth = 10,
-  selectedYear = 2026,
-  initialType = 'OUTFLOW'
+  selectedMonth = new Date().getMonth() + 1,
+  selectedYear = new Date().getFullYear(),
+  initialType = 'OUTFLOW',
+  editingTransaction = null
 }) {
+  const isEditing = Boolean(editingTransaction?._id);
   const [type, setType] = useState(initialType);
   const [flowDirection, setFlowDirection] = useState('TRAVELLER_TO_COMPANY');
   const [category, setCategory] = useState('STAFF_SALARIES');
@@ -81,47 +83,97 @@ export default function AddTransactionModal({
   const [referenceNumber, setReferenceNumber] = useState('');
   const [screenshot, setScreenshot] = useState('');
   const [screenshotName, setScreenshotName] = useState('');
+  const [screenshotDirty, setScreenshotDirty] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const fileInputRef = useRef(null);
 
   useEffect(() => {
-    if (isOpen) {
-      setType(initialType || 'OUTFLOW');
-      if (initialType === 'INFLOW') {
-        setFlowDirection('TRAVELLER_TO_COMPANY');
-        setCategory('TRAVELLER_TO_COMPANY');
+    if (!isOpen) return;
+
+    setScreenshotDirty(false);
+
+    if (editingTransaction?._id) {
+      const txType = editingTransaction.type || 'OUTFLOW';
+      setType(txType);
+      if (txType === 'INFLOW') {
+        const dir = editingTransaction.flowDirection === 'SUPPLIER_TO_COMPANY'
+          ? 'SUPPLIER_TO_COMPANY'
+          : 'TRAVELLER_TO_COMPANY';
+        setFlowDirection(dir);
+        setCategory(dir);
       } else {
         setFlowDirection('');
-        setCategory('STAFF_SALARIES');
+        setCategory(
+          CATEGORIES.some((c) => c.value === editingTransaction.category)
+            ? editingTransaction.category
+            : 'STAFF_SALARIES'
+        );
       }
+      setAmount(editingTransaction.amount !== undefined ? String(editingTransaction.amount) : '');
+      setPaymentMode(editingTransaction.paymentMode || 'Kalpana BOI');
+      setDescription(editingTransaction.description || '');
+      setReferenceNumber(editingTransaction.referenceNumber || '');
+      setDate(
+        editingTransaction.date
+          ? new Date(editingTransaction.date).toISOString().split('T')[0]
+          : new Date().toISOString().split('T')[0]
+      );
       setScreenshot('');
       setScreenshotName('');
-      const today = new Date();
-      const currentYear = today.getFullYear();
-      const currentMonth = today.getMonth() + 1;
 
-      if (selectedYear === currentYear && selectedMonth === currentMonth) {
-        setDate(today.toISOString().split('T')[0]);
-      } else {
-        const m = String(selectedMonth).padStart(2, '0');
-        setDate(`${selectedYear}-${m}-01`);
+      if (editingTransaction.hasScreenshot) {
+        apiFetch(`/transactions/${editingTransaction._id}/screenshot`)
+          .then((res) => {
+            if (res?.screenshot) {
+              setScreenshot(res.screenshot);
+              setScreenshotName('Existing receipt screenshot');
+            }
+          })
+          .catch(() => {});
       }
+      return;
     }
-  }, [isOpen, selectedMonth, selectedYear, initialType]);
 
-  // Sync flowDirection when type toggles
-  useEffect(() => {
-    if (type === 'INFLOW') {
-      if (flowDirection !== 'TRAVELLER_TO_COMPANY' && flowDirection !== 'SUPPLIER_TO_COMPANY') {
-        setFlowDirection('TRAVELLER_TO_COMPANY');
-      }
+    setType(initialType || 'OUTFLOW');
+    if (initialType === 'INFLOW') {
+      setFlowDirection('TRAVELLER_TO_COMPANY');
       setCategory('TRAVELLER_TO_COMPANY');
     } else {
       setFlowDirection('');
       setCategory('STAFF_SALARIES');
     }
-  }, [type]);
+    setAmount('');
+    setPaymentMode('Kalpana BOI');
+    setDescription('');
+    setReferenceNumber('');
+    setScreenshot('');
+    setScreenshotName('');
+    const today = new Date();
+    const currentYear = today.getFullYear();
+    const currentMonth = today.getMonth() + 1;
+
+    if (selectedYear === currentYear && selectedMonth === currentMonth) {
+      setDate(today.toISOString().split('T')[0]);
+    } else {
+      const m = String(selectedMonth).padStart(2, '0');
+      setDate(`${selectedYear}-${m}-01`);
+    }
+  }, [isOpen, selectedMonth, selectedYear, initialType, editingTransaction]);
+
+  const handleTypeChange = (nextType) => {
+    setType(nextType);
+    if (nextType === 'INFLOW') {
+      const nextDir = flowDirection === 'SUPPLIER_TO_COMPANY' ? 'SUPPLIER_TO_COMPANY' : 'TRAVELLER_TO_COMPANY';
+      setFlowDirection(nextDir);
+      setCategory(nextDir);
+    } else {
+      setFlowDirection('');
+      if (!CATEGORIES.some((c) => c.value === category)) {
+        setCategory('STAFF_SALARIES');
+      }
+    }
+  };
 
   // Clipboard paste listener: allows copy-pasting a screenshot in both forms!
   useEffect(() => {
@@ -180,6 +232,7 @@ export default function AddTransactionModal({
         const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
         setScreenshot(dataUrl);
         setScreenshotName(file.name || 'clipboard-screenshot.jpg');
+        setScreenshotDirty(true);
         toast.success('Screenshot attached successfully');
         } catch {
           toast.error('Failed to process screenshot');
@@ -226,28 +279,46 @@ export default function AddTransactionModal({
       return;
     }
 
+    if (!description.trim()) {
+      toast.error('Please enter a description / payee narration');
+      return;
+    }
+
+    if (!referenceNumber.trim()) {
+      toast.error('Please enter a Txn ID / UTR / Reference No.');
+      return;
+    }
+
     setSubmitting(true);
     try {
       const finalCategory = type === 'INFLOW' ? flowDirection : category;
+      const payload = {
+        type,
+        ...(type === 'INFLOW' ? { flowDirection } : {}),
+        category: finalCategory,
+        amount: parsedAmount,
+        date,
+        paymentMode,
+        description: description.trim(),
+        referenceNumber: referenceNumber.trim(),
+        ...(!isEditing || screenshotDirty ? { screenshot } : {})
+      };
 
-      await apiFetch('/transactions', {
-        method: 'POST',
-        body: JSON.stringify({
-          type,
-          ...(type === 'INFLOW' ? { flowDirection } : {}),
-          category: finalCategory,
-          amount: parsedAmount,
-          date,
-          paymentMode,
-          description,
-          referenceNumber,
-          screenshot
-        })
-      });
-
-      toast.success(
-        `${type === 'INFLOW' ? 'Inflow' : 'Manual outflow'} recorded successfully!`
-      );
+      if (isEditing) {
+        await apiFetch(`/transactions/${editingTransaction._id}`, {
+          method: 'PUT',
+          body: JSON.stringify(payload)
+        });
+        toast.success('Transaction updated successfully!');
+      } else {
+        await apiFetch('/transactions', {
+          method: 'POST',
+          body: JSON.stringify(payload)
+        });
+        toast.success(
+          `${type === 'INFLOW' ? 'Inflow' : 'Manual outflow'} recorded successfully!`
+        );
+      }
       setAmount('');
       setDescription('');
       setReferenceNumber('');
@@ -273,10 +344,12 @@ export default function AddTransactionModal({
 
         <ModalHeader className="mb-3">
           <Heading size="lg" bold className="text-foreground tracking-tight">
-            Record Financial Entry
+            {isEditing ? 'Edit Financial Entry' : 'Record Financial Entry'}
           </Heading>
           <Text size="xs" className="text-muted-foreground">
-            Log corporate cash flows across the 6 settlement channels with screenshot receipt proof
+            {isEditing
+              ? 'Update manual cash flow entry details and receipt proof'
+              : 'Log corporate cash flows across the 6 settlement channels with screenshot receipt proof'}
           </Text>
         </ModalHeader>
 
@@ -294,7 +367,7 @@ export default function AddTransactionModal({
                         ? 'bg-emerald-600 text-white shadow-md shadow-emerald-600/30 font-bold'
                         : 'text-muted-foreground hover:text-foreground'
                     }`}
-                    onClick={() => setType('INFLOW')}
+                    onClick={() => handleTypeChange('INFLOW')}
                   >
                     <ButtonIcon as={ArrowDownLeft} />
                     <ButtonText>Inflow (Money Received)</ButtonText>
@@ -308,7 +381,7 @@ export default function AddTransactionModal({
                         ? 'bg-destructive text-destructive-foreground shadow-md shadow-destructive/25 font-bold'
                         : 'text-muted-foreground hover:text-foreground'
                     }`}
-                    onClick={() => setType('OUTFLOW')}
+                    onClick={() => handleTypeChange('OUTFLOW')}
                   >
                     <ButtonIcon as={ArrowUpRight} />
                     <ButtonText>Outflow (Expense / Payout)</ButtonText>
@@ -408,13 +481,14 @@ export default function AddTransactionModal({
               </FormControl>
 
               {/* Description / Payee / Traveller Note */}
-              <FormControl>
+              <FormControl isRequired>
                 <FormControlLabel>
                   <FormControlLabelText>Description / Payee / Narration</FormControlLabelText>
                 </FormControlLabel>
                 <Input className="bg-muted/30 border-border/70 focus-within:border-primary">
                   <InputField
                     type="text"
+                    required
                     placeholder={
                       type === 'INFLOW'
                         ? 'e.g. Manali trip 2nd installment for booking FT1042'
@@ -427,13 +501,14 @@ export default function AddTransactionModal({
               </FormControl>
 
               {/* Reference / UTR Number */}
-              <FormControl>
+              <FormControl isRequired>
                 <FormControlLabel>
-                  <FormControlLabelText>Txn ID / UTR / Reference No. (Optional)</FormControlLabelText>
+                  <FormControlLabelText>Txn ID / UTR / Reference No.</FormControlLabelText>
                 </FormControlLabel>
                 <Input className="bg-muted/30 border-border/70 focus-within:border-primary">
                   <InputField
                     type="text"
+                    required
                     placeholder="e.g. UTR19482948204 or IMPS-92048"
                     value={referenceNumber}
                     onChange={(e) => setReferenceNumber(e.target.value)}
@@ -479,6 +554,7 @@ export default function AddTransactionModal({
                       onClick={() => {
                         setScreenshot('');
                         setScreenshotName('');
+                        setScreenshotDirty(true);
                       }}
                       className="w-8 h-8 rounded-lg flex items-center justify-center text-rose-400 hover:bg-rose-500/10 transition-all cursor-pointer"
                       title="Remove Screenshot"
@@ -533,7 +609,13 @@ export default function AddTransactionModal({
                 type === 'INFLOW' ? 'bg-emerald-600 hover:bg-emerald-500 text-white shadow-emerald-600/25' : 'shadow-destructive/25'
               }`}
             >
-              <ButtonText>Save {type === 'INFLOW' ? 'Inflow' : 'Expense'}</ButtonText>
+              <ButtonText>
+                {submitting
+                  ? 'Saving...'
+                  : isEditing
+                    ? 'Save Changes'
+                    : `Save ${type === 'INFLOW' ? 'Inflow' : 'Expense'}`}
+              </ButtonText>
             </Button>
           </ModalFooter>
         </form>

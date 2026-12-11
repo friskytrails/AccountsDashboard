@@ -257,9 +257,10 @@ async function getLiveOutflows(req, res) {
             }
           },
           paymentId: '$services.payments.paymentId',
+          bookingTransactionId: '$transactionId',
           paymentTo: '$services.payments.paymentTo',
-          attachment: '$services.payments.attachment',
-          attachmentName: '$services.payments.attachmentName',
+          attachment: { $ifNull: ['$services.payments.screenshot', '$services.payments.attachment'] },
+          attachmentName: { $ifNull: ['$services.payments.screenshotName', '$services.payments.attachmentName'] },
           status: '$services.payments.status',
           verified: '$services.payments.verified',
           details: '$services.payments.details',
@@ -301,6 +302,7 @@ async function getLiveOutflows(req, res) {
         amount,
         paymentMode: s.paymentMode,
         paymentId: s.paymentId || (s._id ? String(s._id).slice(-8) : '—'),
+        bookingTransactionId: s.bookingTransactionId || '',
         paymentTo: s.paymentTo,
         attachment: s.attachment || '',
         details: s.details,
@@ -337,6 +339,12 @@ async function addTransaction(req, res) {
     }
     if (paymentMode && !VALID_PAYMENT_MODES.includes(paymentMode)) {
       return res.status(400).json({ error: `paymentMode must be one of the 6 accounts: ${VALID_PAYMENT_MODES.join(', ')}` });
+    }
+    if (!description || !String(description).trim()) {
+      return res.status(400).json({ error: 'description is required' });
+    }
+    if (!referenceNumber || !String(referenceNumber).trim()) {
+      return res.status(400).json({ error: 'referenceNumber (Txn ID / UTR) is required' });
     }
 
     const resolvedFlowDirection = type === 'INFLOW'
@@ -388,14 +396,27 @@ async function editTransaction(req, res) {
     if (!existingTransaction) return res.status(404).json({ error: 'Transaction not found' });
 
     const effectiveType = type === undefined ? existingTransaction.type : type;
-    const effectiveFlowDirection = flowDirection === undefined ? existingTransaction.flowDirection : flowDirection;
+    const isSwitchingToOutflow = type === 'OUTFLOW' && flowDirection === undefined;
+    const effectiveFlowDirection = isSwitchingToOutflow
+      ? undefined
+      : (flowDirection === undefined
+        ? (effectiveType === 'INFLOW' ? (existingTransaction.flowDirection || 'TRAVELLER_TO_COMPANY') : existingTransaction.flowDirection)
+        : flowDirection);
     const allowedFlowDirections = FLOW_DIRECTIONS_BY_TYPE[effectiveType];
     if (!allowedFlowDirections || (effectiveType === 'INFLOW' && !allowedFlowDirections.includes(effectiveFlowDirection)) ||
         (effectiveType === 'OUTFLOW' && effectiveFlowDirection && !allowedFlowDirections.includes(effectiveFlowDirection))) {
       return res.status(400).json({ error: 'flowDirection must be compatible with type' });
     }
 
+    if (description !== undefined && !String(description).trim()) {
+      return res.status(400).json({ error: 'description is required' });
+    }
+    if (referenceNumber !== undefined && !String(referenceNumber).trim()) {
+      return res.status(400).json({ error: 'referenceNumber (Txn ID / UTR) is required' });
+    }
+
     const update = {};
+    const unset = {};
     if (type) update.type = type;
     if (category) {
       const validCategoriesForType = effectiveType === 'OUTFLOW'
@@ -406,7 +427,11 @@ async function editTransaction(req, res) {
       }
       update.category = category;
     }
-    if (flowDirection) update.flowDirection = flowDirection;
+    if (effectiveType === 'OUTFLOW') {
+      unset.flowDirection = 1;
+    } else if (effectiveFlowDirection) {
+      update.flowDirection = effectiveFlowDirection;
+    }
     if (amount !== undefined) update.amount = parseFloat(amount);
     if (description !== undefined) update.description = description;
     if (paymentMode) update.paymentMode = paymentMode;
@@ -414,7 +439,8 @@ async function editTransaction(req, res) {
     if (screenshot !== undefined) update.screenshot = screenshot;
     if (date) update.date = new Date(date);
 
-    const txn = await Transaction.findByIdAndUpdate(req.params.id, update, { new: true, runValidators: true });
+    const updateQuery = Object.keys(unset).length > 0 ? { $set: update, $unset: unset } : update;
+    const txn = await Transaction.findByIdAndUpdate(req.params.id, updateQuery, { new: true, runValidators: true });
     res.json({ success: true, transaction: txn });
   } catch (err) {
     if (err.name === 'ValidationError') {
@@ -516,15 +542,16 @@ async function getBookingMargins(req, res) {
       match.travellerPhone = { $regex: phone.trim().replace(/[^\d]/g, ''), $options: 'i' };
     }
 
-    // Booking date range (createdAt)
+    // Build date range for booking createdAt and paymentDate
+    let dateRange = null;
     if (!viewAll || viewAll === 'false') {
       if (fromDate || toDate) {
-        match.createdAt = {};
-        if (fromDate) match.createdAt.$gte = new Date(fromDate);
+        dateRange = {};
+        if (fromDate) dateRange.$gte = new Date(fromDate);
         if (toDate) {
           const to = new Date(toDate);
           to.setHours(23, 59, 59, 999);
-          match.createdAt.$lte = to;
+          dateRange.$lte = to;
         }
       } else if (month || year) {
         const m = Number(month);
@@ -534,7 +561,7 @@ async function getBookingMargins(req, res) {
         }
         const startDate = new Date(Date.UTC(y, m - 1, 1, 0, 0, 0, 0));
         const endDate = new Date(Date.UTC(y, m, 0, 23, 59, 59, 999));
-        match.createdAt = { $gte: startDate, $lte: endDate };
+        dateRange = { $gte: startDate, $lte: endDate };
       }
     }
 
@@ -544,6 +571,12 @@ async function getBookingMargins(req, res) {
     }
     if (serviceEndDate) {
       match.endDate = { $lte: (() => { const d = new Date(serviceEndDate); d.setHours(23,59,59,999); return d; })() };
+    }
+
+    // Base match without booking createdAt (used for payment-date-wise GST calculation)
+    const gstBaseMatch = { ...match, gstAmount: { $gt: 0 } };
+    if (dateRange) {
+      match.createdAt = dateRange;
     }
 
     // Pipeline: add marginPercentage, lookup creator name, facet for summary + paged rows
@@ -652,14 +685,72 @@ async function getBookingMargins(req, res) {
       }
     ];
 
-    const [result] = await db.collection('bookings').aggregate(pipeline).toArray();
+    // Payment-date-wise GST pipeline: attributes each booking's GST proportionally by verified payment dates
+    const gstPaymentMatch = [
+      {
+        $or: [
+          { 'payments.status': { $in: ['VERIFIED', 'PAID'] } },
+          { 'payments.verified': true }
+        ]
+      },
+      { 'payments.status': { $nin: ['REJECTED', 'DISAPPROVED'] } }
+    ];
+    if (dateRange) {
+      gstPaymentMatch.push({ 'payments.paymentDateObj': dateRange });
+    }
+
+    const gstPipeline = [
+      { $match: gstBaseMatch },
+      { $unwind: '$payments' },
+      {
+        $addFields: {
+          'payments.paymentDateObj': {
+            $cond: {
+              if: { $eq: [{ $type: '$payments.paymentDate' }, 'date'] },
+              then: '$payments.paymentDate',
+              else: { $toDate: '$payments.paymentDate' }
+            }
+          }
+        }
+      },
+      { $match: { $and: gstPaymentMatch } },
+      {
+        $group: {
+          _id: null,
+          totalGstAmount: {
+            $sum: {
+              $cond: [
+                { $gt: [{ $toDouble: { $ifNull: ['$paidAmount', 0] } }, 0] },
+                {
+                  $multiply: [
+                    { $toDouble: { $ifNull: ['$gstAmount', 0] } },
+                    {
+                      $divide: [
+                        { $toDouble: { $ifNull: ['$payments.amountPaid', 0] } },
+                        { $toDouble: { $ifNull: ['$paidAmount', 0] } }
+                      ]
+                    }
+                  ]
+                },
+                0
+              ]
+            }
+          }
+        }
+      }
+    ];
+
+    const [[result], [gstResult]] = await Promise.all([
+      db.collection('bookings').aggregate(pipeline).toArray(),
+      db.collection('bookings').aggregate(gstPipeline).toArray()
+    ]);
 
     const rawSummary = result?.summary?.[0] || {};
     const totalPackageCost = Math.round(rawSummary.totalPackageCost || 0);
     const totalPaidAmount = Math.round(rawSummary.totalPaidAmount || 0);
     const totalDueAmount = Math.round(rawSummary.totalDueAmount || 0);
     const totalProfitMargin = Math.round(rawSummary.totalProfitMargin || 0);
-    const totalGstAmount = Math.round(rawSummary.totalGstAmount || 0);
+    const totalGstAmount = Math.round(gstResult?.totalGstAmount || 0);
     const totalCount = rawSummary.totalCount || 0;
     const profitableCount = rawSummary.profitableCount || 0;
     const lossCount = rawSummary.lossCount || 0;

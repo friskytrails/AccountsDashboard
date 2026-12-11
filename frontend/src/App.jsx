@@ -11,8 +11,8 @@ import LoginPage from './pages/LoginPage';
 
 function AppRoutes() {
   const { isAuthenticated } = useAuth();
-  const [selectedMonth, setSelectedMonth] = useState(9); // September 2026 (active bookings data)
-  const [selectedYear, setSelectedYear] = useState(2026);
+  const [selectedMonth, setSelectedMonth] = useState(() => new Date().getMonth() + 1);
+  const [selectedYear, setSelectedYear] = useState(() => new Date().getFullYear());
 
   const handleMonthChange = (m, y) => {
     setSelectedMonth(m);

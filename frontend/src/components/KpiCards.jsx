@@ -17,12 +17,15 @@ export default function KpiCards({
   year,
   loading = false
 }) {
-  const lastDay = new Date(year || 2026, month || 9, 0).getDate();
-  const monthName = new Date(year || 2026, (month || 9) - 1).toLocaleString('en-US', { month: 'short' });
+  const now = new Date();
+  const activeMonth = month || now.getMonth() + 1;
+  const activeYear = year || now.getFullYear();
+  const lastDay = new Date(activeYear, activeMonth, 0).getDate();
+  const monthName = new Date(activeYear, activeMonth - 1).toLocaleString('en-US', { month: 'short' });
 
   // Previous month name for carry-forward label
-  const prevMonthNum = (month || 9) === 1 ? 12 : (month || 9) - 1;
-  const prevYear = (month || 9) === 1 ? (year || 2026) - 1 : (year || 2026);
+  const prevMonthNum = activeMonth === 1 ? 12 : activeMonth - 1;
+  const prevYear = activeMonth === 1 ? activeYear - 1 : activeYear;
   const prevMonthName = new Date(prevYear, prevMonthNum - 1).toLocaleString('en-US', { month: 'short' });
 
   // Calculate cash retention ratio

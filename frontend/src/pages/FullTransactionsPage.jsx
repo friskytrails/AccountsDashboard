@@ -25,10 +25,13 @@ import {
   Briefcase,
   ShieldCheck,
   ArrowUpDown,
-  Image as ImageIcon
+  Image as ImageIcon,
+  Pencil,
+  Trash2
 } from 'lucide-react';
 import { apiFetch } from '../utils/api';
 import toast from 'react-hot-toast';
+import AddTransactionModal from '../components/AddTransactionModal';
 
 // Settlement channels configured in treasury - strictly the 6 Accounts + Cash & Other
 const SETTLEMENT_CHANNELS = [
@@ -118,8 +121,9 @@ const MONTH_NAMES = [
 export default function FullTransactionsPage({ selectedMonth: propMonth, selectedYear: propYear }) {
   const navigate = useNavigate();
   const outletCtx = useOutletContext() || {};
-  const selectedMonth = propMonth || outletCtx.selectedMonth || 10;
-  const selectedYear = propYear || outletCtx.selectedYear || 2026;
+  const now = new Date();
+  const selectedMonth = propMonth || outletCtx.selectedMonth || now.getMonth() + 1;
+  const selectedYear = propYear || outletCtx.selectedYear || now.getFullYear();
 
   // Tab: 'INFLOW' (Cash Inflow) | 'OUTFLOW' (Cash Outflow)
   const [activeTab, setActiveTab] = useState('INFLOW');
@@ -129,6 +133,8 @@ export default function FullTransactionsPage({ selectedMonth: propMonth, selecte
   const [selectedChannel, setSelectedChannel] = useState('All Channels');
   // Inflow flow classification filter: 'ALL' | 'TRAVELLER_TO_COMPANY' | 'SUPPLIER_TO_COMPANY' | 'MANUAL'
   const [inflowFlowFilter, setInflowFlowFilter] = useState('ALL');
+  // Outflow flow classification filter: 'ALL' | 'COMPANY_TO_SUPPLIER' | 'COMPANY_TO_TRAVELLER' | 'MANUAL'
+  const [outflowFlowFilter, setOutflowFlowFilter] = useState('ALL');
   // Search query
   const [searchQuery, setSearchQuery] = useState('');
   // Sort field: 'date_desc' | 'date_asc' | 'amount_desc' | 'amount_asc' | 'name_asc'
@@ -139,6 +145,11 @@ export default function FullTransactionsPage({ selectedMonth: propMonth, selecte
   const [copiedId, setCopiedId] = useState(null);
   // Screenshot preview modal
   const [activeScreenshot, setActiveScreenshot] = useState(null); // { url, title }
+  // Description detail modal for manual entries
+  const [activeDescription, setActiveDescription] = useState(null);
+  // Edit & delete state for manual transactions
+  const [editingTransaction, setEditingTransaction] = useState(null);
+  const [deletingId, setDeletingId] = useState(null);
 
   // Data states
   const [inflows, setInflows] = useState([]);
@@ -491,6 +502,7 @@ export default function FullTransactionsPage({ selectedMonth: propMonth, selecte
     const bmsRows = filteredBookings.map((b) => ({
       ...b,
       _rowKey: `bms-${b._id || b.paymentId}`,
+      transactionId: b.bookingTransactionId || '—',
       flowDirection: 'TRAVELLER_TO_COMPANY',
       _isManual: false,
     }));
@@ -508,13 +520,15 @@ export default function FullTransactionsPage({ selectedMonth: propMonth, selecte
           ...t,
           _rowKey: `manual-${t._id}`,
           _id: `manual-${t._id}`,
-          paymentId: t.referenceNumber || '—',
+          transactionId: t.referenceNumber || '—',
+          paymentId: t._id ? String(t._id).slice(-8).toUpperCase() : '—',
           paymentDate: t.date,
           amountPaid: t.amount,
           attachment: '',
           screenshotTransactionId: t.hasScreenshot ? t._id : null,
           flowDirection: flow,
           _isManual: true,
+          _manualTx: t,
         };
       });
 
@@ -582,9 +596,10 @@ export default function FullTransactionsPage({ selectedMonth: propMonth, selecte
         const bId = (s.bookingId || '').toLowerCase();
         const city = (s.city || '').toLowerCase();
         const paymentId = (s.paymentId || '').toString().toLowerCase();
+        const txnId = (s.bookingTransactionId || '').toString().toLowerCase();
         const category = (s.category || '').toLowerCase();
         const mode = (s.paymentMode || '').toLowerCase();
-        return name.includes(q) || id.includes(q) || bId.includes(q) || city.includes(q) || paymentId.includes(q) || category.includes(q) || mode.includes(q);
+        return name.includes(q) || id.includes(q) || bId.includes(q) || city.includes(q) || paymentId.includes(q) || txnId.includes(q) || category.includes(q) || mode.includes(q);
       }
       return true;
     });
@@ -595,13 +610,15 @@ export default function FullTransactionsPage({ selectedMonth: propMonth, selecte
     const supplierRows = filteredSuppliers.map((s) => ({
       _key: `sup-${s._id || s.supplierId}`,
       bookingId: s.bookingId || '—',
+      transactionId: s.bookingTransactionId || '—',
       paymentId: s.paymentId || '—',
       category: s.category || 'OTHERS',
       date: s.date,
       amount: s.amount || 0,
       account: resolveAccount(s.paymentMode),
       attachment: s.attachment || '',
-      entryType: getLiveOutflowDirection(s.paymentTo)
+      entryType: getLiveOutflowDirection(s.paymentTo),
+      _isManual: false,
     }));
 
     const manualOutRows = filteredManual
@@ -610,7 +627,9 @@ export default function FullTransactionsPage({ selectedMonth: propMonth, selecte
         return {
           _key: `man-${t._id}`,
           bookingId: '—',
-          paymentId: t.referenceNumber || '—',
+          description: t.description || '',
+          transactionId: t.referenceNumber || '—',
+          paymentId: t._id ? String(t._id).slice(-8).toUpperCase() : '—',
           category: t.category || 'OTHERS',
           date: t.date,
           amount: t.amount || 0,
@@ -621,7 +640,9 @@ export default function FullTransactionsPage({ selectedMonth: propMonth, selecte
             ? 'COMPANY_TO_TRAVELLER'
             : t.flowDirection === 'COMPANY_TO_SUPPLIER'
               ? 'COMPANY_TO_SUPPLIER'
-              : 'MANUAL')
+              : 'MANUAL'),
+          _isManual: true,
+          _manualTx: t,
         };
       });
 
@@ -636,10 +657,54 @@ export default function FullTransactionsPage({ selectedMonth: propMonth, selecte
     return rows;
   }, [filteredSuppliers, filteredManual, sortBy]);
 
-  const displayedOutflowRows = allOutflowRows;
+  const outflowMetrics = useMemo(() => {
+    let companyToSupplierCount = 0;
+    let companyToTravellerCount = 0;
+    let manualCount = 0;
+
+    allOutflowRows.forEach((row) => {
+      if (row.entryType === 'COMPANY_TO_SUPPLIER') {
+        companyToSupplierCount += 1;
+      } else if (row.entryType === 'COMPANY_TO_TRAVELLER') {
+        companyToTravellerCount += 1;
+      } else {
+        manualCount += 1;
+      }
+    });
+
+    return {
+      totalCount: allOutflowRows.length,
+      companyToSupplierCount,
+      companyToTravellerCount,
+      manualCount,
+    };
+  }, [allOutflowRows]);
+
+  const displayedOutflowRows = useMemo(() => {
+    if (outflowFlowFilter === 'ALL') return allOutflowRows;
+    return allOutflowRows.filter((r) => r.entryType === outflowFlowFilter);
+  }, [allOutflowRows, outflowFlowFilter]);
 
   // Active counts & totals
   const totalVolume = displayedInflowRows.reduce((sum, b) => sum + Number(b.amountPaid || 0), 0);
+
+  const handleDeleteManual = async (tx) => {
+    if (!tx?._id || deletingId) return;
+    const label = tx.description || tx.referenceNumber || `₹${Number(tx.amount || 0).toLocaleString('en-IN')}`;
+    if (!window.confirm(`Delete this manual ${tx.type === 'INFLOW' ? 'inflow' : 'outflow'} (${label})?`)) {
+      return;
+    }
+    setDeletingId(tx._id);
+    try {
+      await apiFetch(`/transactions/${tx._id}`, { method: 'DELETE' });
+      toast.success('Transaction deleted');
+      loadTransactions();
+    } catch (err) {
+      toast.error(err.message || 'Could not delete transaction');
+    } finally {
+      setDeletingId(null);
+    }
+  };
 
   // Export to CSV helper
   const exportCSV = () => {
@@ -1191,13 +1256,15 @@ export default function FullTransactionsPage({ selectedMonth: propMonth, selecte
                 <thead>
                   <tr className="border-b border-border/50 bg-muted/20">
                     {[
-                      { label: 'Booking ID' },
+                      { label: 'Booking / Description' },
                       { label: 'Flow Type' },
+                      { label: 'Transaction ID' },
                       { label: 'Payment ID' },
                       { label: 'Account' },
                       { label: 'Date' },
                       { label: 'Screenshot', align: 'center' },
                       { label: 'Amount', align: 'right' },
+                      { label: 'Actions', align: 'center' },
                     ].map(col => (
                       <th
                         key={col.label}
@@ -1241,6 +1308,34 @@ export default function FullTransactionsPage({ selectedMonth: propMonth, selecte
                                 <span>{b.bookingId}</span>
                                 <ExternalLink className="w-3.5 h-3.5 transition-transform group-hover/bms:translate-x-0.5 group-hover/bms:-translate-y-0.5" />
                               </a>
+                            ) : b._isManual ? (
+                              b.description ? (
+                                <div className="flex items-center gap-1.5 max-w-[230px]">
+                                  <span
+                                    className="text-xs font-medium text-foreground/90 truncate"
+                                    title={b.description}
+                                  >
+                                    {b.description}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => setActiveDescription({
+                                      title: 'Manual Inflow Description',
+                                      description: b.description,
+                                      amount: b.amountPaid,
+                                      date: b.paymentDate,
+                                      paymentMode: channel,
+                                      referenceNumber: b.paymentId,
+                                      type: 'INFLOW'
+                                    })}
+                                    className="shrink-0 text-[11px] font-semibold text-primary hover:text-primary/80 hover:underline cursor-pointer"
+                                  >
+                                    View more
+                                  </button>
+                                </div>
+                              ) : (
+                                <span className="text-xs font-semibold text-muted-foreground/50">—</span>
+                              )
                             ) : (
                               <span className="text-xs font-semibold text-muted-foreground/50">—</span>
                             )}
@@ -1264,7 +1359,26 @@ export default function FullTransactionsPage({ selectedMonth: propMonth, selecte
                           </span>
                         </td>
 
-                        {/* 3. Payment ID */}
+                        {/* 3. Transaction ID */}
+                        <td className="px-4 py-3.5 whitespace-nowrap" onClick={e => e.stopPropagation()}>
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-xs text-foreground font-mono font-medium tabular-nums">
+                              {b.transactionId || '—'}
+                            </span>
+                            {b.transactionId && b.transactionId !== '—' && (
+                              <button
+                                type="button"
+                                onClick={() => copyText(b.transactionId, `txn-${id}`)}
+                                className="opacity-0 group-hover:opacity-100 transition-opacity text-muted-foreground/50 hover:text-muted-foreground cursor-pointer p-0.5"
+                                title="Copy Transaction ID"
+                              >
+                                {copiedId === `txn-${id}` ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                              </button>
+                            )}
+                          </div>
+                        </td>
+
+                        {/* 4. Payment ID */}
                         <td className="px-4 py-3.5 whitespace-nowrap" onClick={e => e.stopPropagation()}>
                           <div className="flex items-center gap-1.5">
                             <span className="text-xs text-foreground font-medium tabular-nums">
@@ -1319,6 +1433,33 @@ export default function FullTransactionsPage({ selectedMonth: propMonth, selecte
                             +₹{Number(b.amountPaid || 0).toLocaleString('en-IN')}
                           </span>
                         </td>
+
+                        {/* 8. Actions (Manual Inflow only) */}
+                        <td className="px-4 py-3.5 whitespace-nowrap text-center" onClick={e => e.stopPropagation()}>
+                          {b._isManual && b._manualTx ? (
+                            <div className="inline-flex items-center justify-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setEditingTransaction(b._manualTx)}
+                                className="p-1.5 rounded-md bg-muted/60 hover:bg-primary/15 text-muted-foreground hover:text-primary border border-border/60 hover:border-primary/30 transition-all cursor-pointer"
+                                title="Edit manual inflow"
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={deletingId === b._manualTx._id}
+                                onClick={() => handleDeleteManual(b._manualTx)}
+                                className="p-1.5 rounded-md bg-muted/60 hover:bg-rose-500/15 text-muted-foreground hover:text-rose-400 border border-border/60 hover:border-rose-500/30 transition-all cursor-pointer disabled:opacity-40"
+                                title="Delete manual inflow"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          ) : (
+                            <span className="text-xs text-muted-foreground/40">—</span>
+                          )}
+                        </td>
                       </tr>
                     );
                   })}
@@ -1330,39 +1471,105 @@ export default function FullTransactionsPage({ selectedMonth: propMonth, selecte
       ) : (
         /* ═══════════════════════════════════════════════════════
            TAB 2: CASH OUTFLOW — SUPPLIER + MANUAL EXPENSES
-           Columns: Booking ID | Payment ID | Flow Type | Category | Account | Date | SS | Amount
+           Columns: Booking / Description | Transaction ID | Payment ID | Flow Type | Category | Account | Date | SS | Amount | Actions
            ═══════════════════════════════════════════════════════ */
-        displayedOutflowRows.length === 0 ? (
-          <div className="p-16 rounded-2xl border border-border/60 bg-muted/20 text-center space-y-2">
-            <ArrowUpRight className="w-10 h-10 text-muted-foreground/40 mx-auto mb-2" />
-            <h3 className="text-sm font-semibold text-foreground">No Cash Outflows Found</h3>
-            <p className="text-xs text-muted-foreground max-w-sm mx-auto">
-              No cash outflows recorded for the selected account and period.
-            </p>
-          </div>
-        ) : (
-          <div className="rounded-2xl border border-border/60 bg-card/80 backdrop-blur-xl shadow-xl overflow-hidden">
-            {/* Table sub-header with Flow Filter Segmented Control */}
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between px-5 py-4 border-b border-border/50 gap-3">
-              <div className="flex items-center gap-2.5">
-                <ArrowUpRight className="w-4 h-4 text-rose-400" />
-                <span className="text-sm font-bold text-foreground">Cash Outflow Ledger</span>
-                <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-rose-500/10 text-rose-400 border border-rose-500/20 tabular-nums">
-                  {displayedOutflowRows.length} records
-                </span>
-                <span className="text-xs font-bold text-rose-400 tabular-nums">
-                  (-₹{displayedOutflowRows.reduce((s, r) => s + Number(r.amount || 0), 0).toLocaleString('en-IN')})
-                </span>
-              </div>
-
+        <div className="rounded-2xl border border-border/60 bg-card/80 backdrop-blur-xl shadow-xl overflow-hidden">
+          {/* Table sub-header with Flow Filter Segmented Control */}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between px-5 py-4 border-b border-border/50 gap-3">
+            <div className="flex items-center gap-2.5">
+              <ArrowUpRight className="w-4 h-4 text-rose-400" />
+              <span className="text-sm font-bold text-foreground">Cash Outflow Ledger</span>
+              <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-rose-500/10 text-rose-400 border border-rose-500/20 tabular-nums">
+                {displayedOutflowRows.length} records
+              </span>
+              <span className="text-xs font-bold text-rose-400 tabular-nums">
+                (-₹{displayedOutflowRows.reduce((s, r) => s + Number(r.amount || 0), 0).toLocaleString('en-IN')})
+              </span>
             </div>
 
+            {/* Flow Direction Filter Pills */}
+            <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-muted/40 border border-border/50">
+              <button
+                type="button"
+                onClick={() => setOutflowFlowFilter('ALL')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                  outflowFlowFilter === 'ALL'
+                    ? 'bg-card text-foreground shadow-sm border border-border/80 font-bold'
+                    : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                <span>All Outflows</span>
+                <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-muted text-muted-foreground font-mono">
+                  {outflowMetrics.totalCount}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setOutflowFlowFilter('COMPANY_TO_SUPPLIER')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                  outflowFlowFilter === 'COMPANY_TO_SUPPLIER'
+                    ? 'bg-blue-500/15 text-blue-400 border border-blue-500/40 shadow-sm font-bold'
+                    : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                <Building2 className="w-3.5 h-3.5 text-blue-400" />
+                <span>Company to Supplier</span>
+                <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-blue-500/20 text-blue-400 font-mono">
+                  {outflowMetrics.companyToSupplierCount}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setOutflowFlowFilter('COMPANY_TO_TRAVELLER')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                  outflowFlowFilter === 'COMPANY_TO_TRAVELLER'
+                    ? 'bg-amber-500/15 text-amber-400 border border-amber-500/40 shadow-sm font-bold'
+                    : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                <Users className="w-3.5 h-3.5 text-amber-400" />
+                <span>Company to Traveller</span>
+                <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-amber-500/20 text-amber-400 font-mono">
+                  {outflowMetrics.companyToTravellerCount}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setOutflowFlowFilter('MANUAL')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                  outflowFlowFilter === 'MANUAL'
+                    ? 'bg-rose-500/15 text-rose-400 border border-rose-500/40 shadow-sm font-bold'
+                    : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5 text-rose-400" />
+                <span>Manual Outflow</span>
+                <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-rose-500/20 text-rose-400 font-mono">
+                  {outflowMetrics.manualCount}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          {displayedOutflowRows.length === 0 ? (
+            <div className="p-16 text-center space-y-2">
+              <ArrowUpRight className="w-10 h-10 text-muted-foreground/40 mx-auto mb-2" />
+              <h3 className="text-sm font-semibold text-foreground">No Cash Outflows Found</h3>
+              <p className="text-xs text-muted-foreground max-w-sm mx-auto">
+                No cash outflows recorded for the selected flow filter, account, and period.
+              </p>
+            </div>
+          ) : (
             <div className="overflow-x-auto">
               <table className="w-full text-left min-w-[780px]">
                 <thead>
                   <tr className="border-b border-border/50 bg-muted/20">
                     {[
-                      { label: 'Booking ID' },
+                      { label: 'Booking / Description' },
+                      { label: 'Transaction ID' },
                       { label: 'Payment ID' },
                       { label: 'Flow Type' },
                       { label: 'Category' },
@@ -1370,6 +1577,7 @@ export default function FullTransactionsPage({ selectedMonth: propMonth, selecte
                       { label: 'Date' },
                       { label: 'SS', align: 'center' },
                       { label: 'Amount', align: 'right' },
+                      { label: 'Actions', align: 'center' },
                     ].map(col => (
                       <th
                         key={col.label}
@@ -1399,16 +1607,72 @@ export default function FullTransactionsPage({ selectedMonth: propMonth, selecte
                             <span>{row.bookingId}</span>
                             <ExternalLink className="w-3 h-3" />
                           </a>
+                        ) : row._isManual && row.description ? (
+                          <div className="flex items-center gap-1.5 max-w-[230px]">
+                            <span
+                              className="text-xs font-medium text-foreground/90 truncate"
+                              title={row.description}
+                            >
+                              {row.description}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setActiveDescription({
+                                title: 'Manual Outflow Description',
+                                description: row.description,
+                                amount: row.amount,
+                                date: row.date,
+                                paymentMode: row.account,
+                                referenceNumber: row.paymentId,
+                                category: row.category,
+                                type: 'OUTFLOW'
+                              })}
+                              className="shrink-0 text-[11px] font-semibold text-primary hover:text-primary/80 hover:underline cursor-pointer"
+                            >
+                              View more
+                            </button>
+                          </div>
                         ) : (
                           <span className="text-xs font-semibold text-muted-foreground/50">—</span>
                         )}
                       </td>
 
-                      {/* 2. Payment ID */}
+                      {/* 2. Transaction ID */}
                       <td className="px-4 py-3.5 whitespace-nowrap">
-                        <span className="text-xs text-foreground font-medium tabular-nums">
-                          {row.paymentId}
-                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-xs text-foreground font-mono font-medium tabular-nums">
+                            {row.transactionId || '—'}
+                          </span>
+                          {row.transactionId && row.transactionId !== '—' && (
+                            <button
+                              type="button"
+                              onClick={() => copyText(row.transactionId, `out-txn-${row._key}`)}
+                              className="opacity-0 group-hover:opacity-100 transition-opacity text-muted-foreground/50 hover:text-muted-foreground cursor-pointer p-0.5"
+                              title="Copy Transaction ID"
+                            >
+                              {copiedId === `out-txn-${row._key}` ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                            </button>
+                          )}
+                        </div>
+                      </td>
+
+                      {/* 3. Payment ID */}
+                      <td className="px-4 py-3.5 whitespace-nowrap">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-xs text-foreground font-medium tabular-nums">
+                            {row.paymentId}
+                          </span>
+                          {row.paymentId && row.paymentId !== '—' && (
+                            <button
+                              type="button"
+                              onClick={() => copyText(row.paymentId, `out-pay-${row._key}`)}
+                              className="opacity-0 group-hover:opacity-100 transition-opacity text-muted-foreground/50 hover:text-muted-foreground cursor-pointer p-0.5"
+                              title="Copy Payment ID"
+                            >
+                              {copiedId === `out-pay-${row._key}` ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                            </button>
+                          )}
+                        </div>
                       </td>
 
                       {/* 3. Flow Type */}
@@ -1469,14 +1733,123 @@ export default function FullTransactionsPage({ selectedMonth: propMonth, selecte
                           -₹{Number(row.amount).toLocaleString('en-IN')}
                         </span>
                       </td>
+
+                      {/* 9. Actions (Manual Outflow only) */}
+                      <td className="px-4 py-3.5 whitespace-nowrap text-center">
+                        {row._isManual && row._manualTx ? (
+                          <div className="inline-flex items-center justify-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setEditingTransaction(row._manualTx)}
+                              className="p-1.5 rounded-md bg-muted/60 hover:bg-primary/15 text-muted-foreground hover:text-primary border border-border/60 hover:border-primary/30 transition-all cursor-pointer"
+                              title="Edit manual outflow"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={deletingId === row._manualTx._id}
+                              onClick={() => handleDeleteManual(row._manualTx)}
+                              className="p-1.5 rounded-md bg-muted/60 hover:bg-rose-500/15 text-muted-foreground hover:text-rose-400 border border-border/60 hover:border-rose-500/30 transition-all cursor-pointer disabled:opacity-40"
+                              title="Delete manual outflow"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ) : (
+                          <span className="text-xs text-muted-foreground/40">—</span>
+                        )}
+                      </td>
                     </tr>
                   ))}
                 </tbody>
               </table>
             </div>
-          </div>
-        )
+          )}
+        </div>
       )}
+
+      {/* ── Manual Description Detail Modal ── */}
+      {activeDescription && (
+        <div
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4"
+          onClick={() => setActiveDescription(null)}
+        >
+          <div
+            className="bg-card border border-border/80 rounded-2xl max-w-lg w-full overflow-hidden shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between px-5 py-4 border-b border-border/60">
+              <div className="flex items-center gap-2">
+                {activeDescription.type === 'INFLOW' ? (
+                  <ArrowDownLeft className="w-4 h-4 text-emerald-400" />
+                ) : (
+                  <ArrowUpRight className="w-4 h-4 text-rose-400" />
+                )}
+                <h3 className="text-sm font-bold text-foreground">
+                  {activeDescription.title}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveDescription(null)}
+                className="w-7 h-7 rounded-lg flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-muted/60 cursor-pointer transition-colors"
+                aria-label="Close description modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <div className="rounded-xl border border-border/60 bg-muted/30 p-3.5">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground mb-1.5">
+                  Description / Payee / Narration
+                </div>
+                <p className="text-sm text-foreground leading-relaxed whitespace-pre-wrap break-words">
+                  {activeDescription.description}
+                </p>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3 text-xs">
+                <div className="rounded-lg border border-border/50 bg-muted/20 px-3 py-2">
+                  <div className="text-[11px] text-muted-foreground">Amount</div>
+                  <div className={`font-bold tabular-nums mt-0.5 ${activeDescription.type === 'INFLOW' ? 'text-emerald-400' : 'text-rose-400'}`}>
+                    {activeDescription.type === 'INFLOW' ? '+' : '-'}₹{Number(activeDescription.amount || 0).toLocaleString('en-IN')}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-border/50 bg-muted/20 px-3 py-2">
+                  <div className="text-[11px] text-muted-foreground">Date</div>
+                  <div className="font-semibold text-foreground mt-0.5">
+                    {formatDate(activeDescription.date)}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-border/50 bg-muted/20 px-3 py-2">
+                  <div className="text-[11px] text-muted-foreground">Account</div>
+                  <div className="font-semibold text-foreground mt-0.5">
+                    {activeDescription.paymentMode || '—'}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-border/50 bg-muted/20 px-3 py-2">
+                  <div className="text-[11px] text-muted-foreground">Txn / Reference ID</div>
+                  <div className="font-mono font-semibold text-foreground mt-0.5 truncate">
+                    {activeDescription.referenceNumber || '—'}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── Edit Manual Transaction Modal ── */}
+      <AddTransactionModal
+        isOpen={Boolean(editingTransaction)}
+        onClose={() => setEditingTransaction(null)}
+        onSuccess={loadTransactions}
+        selectedMonth={selectedMonth}
+        selectedYear={selectedYear}
+        editingTransaction={editingTransaction}
+      />
 
       {/* ── Screenshot Preview Modal (shared between inflow & outflow) ── */}
       {activeScreenshot && (
