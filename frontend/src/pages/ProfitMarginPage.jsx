@@ -129,8 +129,9 @@ function KpiCard({ label, value, icon: Icon, colorClass, bgGlow, badge, subtext,
 export default function ProfitMarginPage({ selectedMonth: propMonth, selectedYear: propYear }) {
   const navigate = useNavigate();
   const outletCtx = useOutletContext() || {};
-  const selectedMonth = propMonth || outletCtx.selectedMonth || 10;
-  const selectedYear = propYear || outletCtx.selectedYear || 2026;
+  const now = new Date();
+  const selectedMonth = propMonth || outletCtx.selectedMonth || now.getMonth() + 1;
+  const selectedYear = propYear || outletCtx.selectedYear || now.getFullYear();
 
   // Status Filter: 'Confirmed' (Default) | 'ALL' | 'Cancelled'
   const [statusFilter, setStatusFilter] = useState('Confirmed');
@@ -374,11 +375,11 @@ export default function ProfitMarginPage({ selectedMonth: propMonth, selectedYea
             colorClass="text-sky-400"
             bgGlow="bg-sky-500"
             badge={{
-              text: 'Tax Component',
+              text: 'Payment Date Wise',
               icon: BadgeIndianRupee,
               className: 'bg-sky-500/10 border-sky-500/25 text-sky-400'
             }}
-            subtext={`GST liability for ${periodLabel}`}
+            subtext={`GST by payment date for ${periodLabel}`}
           />
 
           <KpiCard
